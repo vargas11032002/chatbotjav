@@ -1,10 +1,12 @@
-﻿import makeWASocket, {
+import dns from 'node:dns'
+dns.setDefaultResultOrder('ipv4first')
+import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   Browsers
 } from '@whiskeysockets/baileys'
 import pino from 'pino'
-import qrcode from 'qrcode-terminal'
+import QRCode from 'qrcode'
 import dotenv from 'dotenv'
 import http from 'node:http'
 import { handleMessage } from './handler.js'
@@ -21,10 +23,22 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' })
 const SESSION_ID = process.env.SESSION_ID || 'jav-bot'
 let reconnectAttempts = 0
 let isConnected = false
+let qrSvg = null
 
-// Servidor HTTP mínimo para Koyeb y UptimeRobot
 const PORT = process.env.PORT || 8000
 http.createServer((req, res) => {
+  if (req.url === '/qr') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    if (qrSvg) {
+      res.end(`<!doctype html><html><head><meta charset="utf-8"><title>QR WhatsApp</title>
+        <style>body{font-family:sans-serif;display:flex;flex-direction:column;align-items:center;padding:40px;background:#fff;color:#000}svg{width:320px;height:320px}</style>
+        </head><body><h2>Escanea este QR con WhatsApp (Dispositivos vinculados)</h2>${qrSvg}<p>Actualiza esta página si el QR expira.</p></body></html>`)
+    } else {
+      res.end('<!doctype html><html><head><meta charset="utf-8"></head><body style="font-family:sans-serif;padding:40px"><h2>QR no disponible</h2><p>El bot ya está conectado o aún no ha generado un QR. Revisa <a href="/">/</a>.</p></body></html>')
+    }
+    return
+  }
+
   res.writeHead(200, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify({
     status: 'ok',
@@ -36,7 +50,18 @@ http.createServer((req, res) => {
 })
 
 async function start() {
-  const { state, saveCreds } = await useAuthState(process.env.DATABASE_URL, SESSION_ID, logger)
+  let state, saveCreds
+  try {
+    const auth = await useAuthState(process.env.DATABASE_URL, SESSION_ID, logger)
+    state = auth.state
+    saveCreds = auth.saveCreds
+  } catch (err) {
+    console.error('No se pudo conectar a Neon:', err.message)
+    console.log('Reintentando en 10s...')
+    setTimeout(start, 10000)
+    return
+  }
+
   const { version } = await fetchLatestBaileysVersion()
 
   const sock = makeWASocket({
@@ -47,19 +72,19 @@ async function start() {
     printQRInTerminal: false,
     markOnlineOnConnect: false,
     syncFullHistory: false,
-    // Evita el timeout de 20s de AwaitingInitialSync en Baileys 7.x
     shouldSyncHistoryMessage: ({ syncType }) => syncType !== 2
   })
 
   sock.ev.on('creds.update', saveCreds)
 
-  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
-      console.log('\nEscanea este QR con WhatsApp (Dispositivos vinculados):\n')
-      qrcode.generate(qr, { small: true })
+      qrSvg = await QRCode.toString(qr, { type: 'svg' })
+      console.log('QR generado: abre /qr en el navegador para escanearlo')
     }
     if (connection === 'open') {
       isConnected = true
+      qrSvg = null
       reconnectAttempts = 0
       console.log('Bot conectado a WhatsApp')
     }
@@ -68,7 +93,7 @@ async function start() {
       const statusCode = lastDisconnect?.error?.output?.statusCode
       const loggedOut = statusCode === DisconnectReason.loggedOut
       if (loggedOut) {
-        console.log('Sesión cerrada. Borra la tabla baileys_auth en Neon y vuelve a escanear el QR.')
+        console.log('Sesión cerrada. Borra la sesión en Neon y vuelve a escanear.')
         process.exit(1)
       }
       reconnectAttempts++
